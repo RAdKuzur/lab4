@@ -13,8 +13,9 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Optional
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Query
 from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from src.ingest.json_decoder import decode_span
@@ -75,6 +76,47 @@ REJECTED: dict[str, Any] = {
 }
 
 REJECTED_LOCK: threading.Lock = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# Pydantic-схемы
+# ---------------------------------------------------------------------------
+
+class ErrorResponse(BaseModel):
+    """Универсальный ответ с ошибкой."""
+    error: str
+
+
+class HealthResponse(BaseModel):
+    """Ответ проверки живости."""
+    status: str
+
+
+class ReadyResponse(BaseModel):
+    """Ответ проверки готовности."""
+    ready: bool
+
+
+class IngestResponse(BaseModel):
+    """Ответ приёма спана."""
+    status: str = Field(..., description="ok или duplicate")
+
+
+class SpanItem(BaseModel):
+    """Один спан в ответе поиска (структура зависит от SpanStore)."""
+    model_config = {"extra": "allow"}
+
+
+class SpansResponse(BaseModel):
+    """Результат поиска спанов."""
+    spans: list[dict]
+    total: int
+    truncated: bool
+
+
+class AuditLogsResponse(BaseModel):
+    """Журнал аудита."""
+    logs: list[dict]
 
 
 def reject(reason: str) -> None:
@@ -165,7 +207,7 @@ def error_response(code: int, message: str) -> JSONResponse:
     """
     return JSONResponse(
         status_code=code,
-        content={"error": message},
+        content=ErrorResponse(error=message).model_dump(),
     )
 
 
@@ -181,28 +223,35 @@ def get_role(request: Request) -> str:
     return request.headers.get("X-Role", "viewer")
 
 
-@app.get("/healthz")
-def health() -> dict[str, str]:
+@app.get("/healthz", response_model=HealthResponse)
+def health() -> HealthResponse:
     """Проверка живости сервиса.
 
     Returns:
         ``{"status": "ok"}``.
     """
-    return {"status": "ok"}
+    return HealthResponse(status="ok")
 
 
-@app.get("/readyz")
-def readiness() -> dict[str, bool]:
+@app.get("/readyz", response_model=ReadyResponse)
+def readiness() -> ReadyResponse:
     """Проверка готовности сервиса.
 
     Returns:
         ``{"ready": True}``.
     """
-    return {"ready": True}
+    return ReadyResponse(ready=True)
 
 
-@app.post("/v1/traces")
-async def ingest_trace(request: Request) -> Any:
+@app.post(
+    "/v1/traces",
+    response_model=IngestResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        415: {"model": ErrorResponse},
+    },
+)
+async def ingest_trace(request: Request) -> IngestResponse | JSONResponse:
     """Принимает и сохраняет один спан.
 
     Последовательно проверяет ``Content-Type``, ``Content-Length``,
@@ -213,8 +262,8 @@ async def ingest_trace(request: Request) -> Any:
         request: HTTP-запрос с JSON-телом спана.
 
     Returns:
-        ``{"status": "ok"}`` при успешной записи,
-        ``{"status": "duplicate"}`` для дубликата,
+        ``IngestResponse(status="ok")`` при успешной записи,
+        ``IngestResponse(status="duplicate")`` для дубликата,
         либо JSON-ответ с ошибкой (400/415).
     """
 
@@ -275,9 +324,9 @@ async def ingest_trace(request: Request) -> Any:
     )
 
     if not added:
-        return {"status": "duplicate"}
+        return IngestResponse(status="duplicate")
 
-    return {"status": "ok"}
+    return IngestResponse(status="ok")
 
 
 @app.get(
@@ -318,20 +367,26 @@ def metrics() -> PlainTextResponse:
     )
 
 
-@app.get("/spans")
+@app.get(
+    "/spans",
+    response_model=SpansResponse,
+    responses={400: {"model": ErrorResponse}},
+)
 async def get_spans(
     request: Request,
     trace_id: Optional[str] = None,
     service: Optional[str] = None,
     status: Optional[str] = None,
-    limit: int = 1000,
-    min_duration_ms: Optional[float] = None,
-) -> Any:
+    limit: int = Query(1000, ge=1, description="Максимальное число спанов"),
+    min_duration_ms: Optional[float] = Query(
+        None, ge=0, description="Минимальная длительность в мс"
+    ),
+) -> SpansResponse | JSONResponse:
     """Ищет спаны по ``trace_id`` или по комбинации фильтров.
 
     Каждый поиск фиксируется в журнале аудита. Числовые параметры
     валидируются: ``limit < 1`` и отрицательный ``min_duration_ms``
-    дают 400.
+    дают 400 (проверка выполняется через ``Query(ge=...)``).
 
     Args:
         request: Входящий HTTP-запрос.
@@ -342,20 +397,8 @@ async def get_spans(
         min_duration_ms: Минимальная длительность в миллисекундах.
 
     Returns:
-        Словарь ``{"spans", "total", "truncated"}`` либо ошибка 400.
+        ``SpansResponse`` либо ошибка 400.
     """
-
-    if limit < 1:
-        return error_response(
-            400,
-            "invalid numeric parameter",
-        )
-
-    if min_duration_ms is not None and min_duration_ms < 0:
-        return error_response(
-            400,
-            "invalid numeric parameter",
-        )
 
     min_dur_ns = (
         int(min_duration_ms * 1e6)
@@ -390,11 +433,12 @@ async def get_spans(
         except ValueError as e:
             return error_response(400, str(e))
 
-        return {
-            "spans": spans,
-            "total": len(spans),
-            "truncated": False,
-        }
+        return SpansResponse(
+            spans=spans,
+            total=len(spans),
+            truncated=False,
+        )
+
     spans, total, truncated = await run_in_threadpool(
         STORE.search,
         service=service,
@@ -403,22 +447,26 @@ async def get_spans(
         limit=limit,
     )
 
-    return {
-        "spans": spans,
-        "total": total,
-        "truncated": truncated,
-    }
+    return SpansResponse(
+        spans=spans,
+        total=total,
+        truncated=truncated,
+    )
 
 
-@app.get("/audit/logs")
-async def audit_logs(request: Request) -> Any:
+@app.get(
+    "/audit/logs",
+    response_model=AuditLogsResponse,
+    responses={403: {"model": ErrorResponse}},
+)
+async def audit_logs(request: Request) -> AuditLogsResponse | JSONResponse:
     """Возвращает журнал аудита для ролей ADMIN и AUDITOR.
 
     Args:
         request: Входящий HTTP-запрос.
 
     Returns:
-        ``{"logs": [...]}`` при наличии прав, иначе ошибка 403.
+        ``AuditLogsResponse`` при наличии прав, иначе ошибка 403.
     """
 
     role = get_role(request)
@@ -430,9 +478,7 @@ async def audit_logs(request: Request) -> Any:
         AUDIT.read_all
     )
 
-    return {
-        "logs": logs,
-    }
+    return AuditLogsResponse(logs=logs)
 
 
 if __name__ == "__main__":

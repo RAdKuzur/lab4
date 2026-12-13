@@ -4,8 +4,9 @@ from pathlib import Path
 from typing import Optional
 
 import requests
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, RedirectResponse, FileResponse, Response
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from auth import (
@@ -51,6 +52,53 @@ def load_users() -> dict:
 USERS: dict = load_users()
 
 
+# ---------------------------------------------------------------------------
+# Pydantic-схемы
+# ---------------------------------------------------------------------------
+
+class LoginRequest(BaseModel):
+    """Тело запроса для аутентификации."""
+    username: str = Field(..., min_length=1, description="Имя пользователя")
+
+
+class LoginResponse(BaseModel):
+    """Ответ при успешном входе."""
+    user: str
+    display_name: str
+    role: str
+    role_label: str
+
+
+class LogoutResponse(BaseModel):
+    """Ответ при выходе."""
+    ok: bool = True
+
+
+class UserInfo(BaseModel):
+    """Информация о пользователе в справочнике."""
+    username: str
+    display_name: str
+    role: str
+    role_label: str
+
+
+class UsersResponse(BaseModel):
+    """Список пользователей."""
+    users: list[UserInfo]
+
+
+class MeResponse(BaseModel):
+    """Данные текущего аутентифицированного пользователя."""
+    user: str
+    role: str
+    role_label: str
+
+
+class ErrorResponse(BaseModel):
+    """Универсальный ответ с ошибкой."""
+    error: str
+
+
 app = FastAPI(
     title="Trace UI",
     description="Web interface for Trace Collector",
@@ -83,7 +131,7 @@ def json_error(code: int, message: str) -> JSONResponse:
     """
     return JSONResponse(
         status_code=code,
-        content={"error": message},
+        content=ErrorResponse(error=message).model_dump(),
     )
 
 
@@ -106,45 +154,38 @@ def map_api(path: str) -> tuple[Optional[str], str]:
     return routes.get(path, (None, ""))
 
 
-@app.post("/api/login")
-async def login(request: Request) -> JSONResponse:
+@app.post(
+    "/api/login",
+    response_model=LoginResponse,
+    responses={400: {"model": ErrorResponse}, 401: {"model": ErrorResponse}},
+)
+async def login(payload: LoginRequest) -> LoginResponse | JSONResponse:
     """Аутентифицирует пользователя по имени и выдаёт cookie сессии.
 
     Args:
-        request: Запрос с JSON-телом ``{"username": ...}``.
+        payload: JSON-тело с именем пользователя (валидируется Pydantic).
 
     Returns:
-        JSONResponse с данными пользователя и установленной cookie
-        ``session`` либо ошибка 400 (невалидный JSON) / 401 (неизвестный
-        пользователь).
+        LoginResponse с данными пользователя либо ошибка 401 (неизвестный
+        пользователь). Ошибка 400 (невалидный JSON) генерируется FastAPI
+        автоматически.
     """
 
-    try:
-        data = json.loads(await request.body() or b"{}")
-
-        if not isinstance(data, dict):
-            return json_error(400, "invalid json")
-
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return json_error(400, "invalid json")
-
-    username = data.get("username", "")
-    user = USERS.get(username)
+    user = USERS.get(payload.username)
 
     if not user:
         return json_error(401, "unknown user")
 
-    token = make_session(username, user["role"])
+    token = make_session(payload.username, user["role"])
 
-    response = JSONResponse({
-        "user": username,
-        "display_name": user["display_name"],
-        "role": user["role"],
-        "role_label": ROLE_LABELS.get(
-            user["role"],
-            user["role"],
-        ),
-    })
+    body = LoginResponse(
+        user=payload.username,
+        display_name=user["display_name"],
+        role=user["role"],
+        role_label=ROLE_LABELS.get(user["role"], user["role"]),
+    )
+
+    response = JSONResponse(body.model_dump())
 
     response.set_cookie(
         key="session",
@@ -158,15 +199,15 @@ async def login(request: Request) -> JSONResponse:
     return response
 
 
-@app.post("/api/logout")
+@app.post("/api/logout", response_model=LogoutResponse)
 def logout() -> JSONResponse:
     """Завершает сессию, удаляя cookie ``session``.
 
     Returns:
-        JSONResponse ``{"ok": true}`` с удалённой cookie.
+        LogoutResponse ``{"ok": true}`` с удалённой cookie.
     """
 
-    response = JSONResponse({"ok": True})
+    response = JSONResponse(LogoutResponse().model_dump())
 
     response.delete_cookie(
         key="session",
@@ -176,40 +217,40 @@ def logout() -> JSONResponse:
     return response
 
 
-@app.get("/api/users")
-def get_users() -> dict:
+@app.get("/api/users", response_model=UsersResponse)
+def get_users() -> UsersResponse:
     """Возвращает список пользователей с ролями и метками.
 
     Returns:
-        Словарь ``{"users": [...]}`` с полями username, display_name,
-        role и role_label.
+        UsersResponse со списком пользователей.
     """
 
-    return {
-        "users": [
-            {
-                "username": username,
-                "display_name": user["display_name"],
-                "role": user["role"],
-                "role_label": ROLE_LABELS.get(
-                    user["role"],
-                    user["role"],
-                ),
-            }
+    return UsersResponse(
+        users=[
+            UserInfo(
+                username=username,
+                display_name=user["display_name"],
+                role=user["role"],
+                role_label=ROLE_LABELS.get(user["role"], user["role"]),
+            )
             for username, user in USERS.items()
         ]
-    }
+    )
 
 
-@app.get("/api/me")
-def get_me(request: Request):
+@app.get(
+    "/api/me",
+    response_model=MeResponse,
+    responses={401: {"model": ErrorResponse}},
+)
+def get_me(request: Request) -> MeResponse | JSONResponse:
     """Возвращает данные текущего аутентифицированного пользователя.
 
     Args:
         request: Входящий HTTP-запрос с cookie сессии.
 
     Returns:
-        Словарь с полями user, role, role_label либо ошибка 401.
+        MeResponse с полями user, role, role_label либо ошибка 401.
     """
 
     session = get_session(request)
@@ -217,17 +258,22 @@ def get_me(request: Request):
     if not session:
         return json_error(401, "unauthorized")
 
-    return {
-        "user": session["user"],
-        "role": session["role"],
-        "role_label": ROLE_LABELS.get(
-            session["role"],
-            session["role"],
-        ),
-    }
+    return MeResponse(
+        user=session["user"],
+        role=session["role"],
+        role_label=ROLE_LABELS.get(session["role"], session["role"]),
+    )
 
 
-@app.get("/api/{path:path}")
+@app.get(
+    "/api/{path:path}",
+    responses={
+        401: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        502: {"model": ErrorResponse},
+    },
+)
 async def collector_proxy(path: str, request: Request) -> Response:
     """Проксирует запрос к коллектору с проверкой прав по RBAC.
 
